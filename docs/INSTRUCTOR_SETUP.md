@@ -36,7 +36,7 @@ The SQL and procedures have not yet run in a Snowflake account. The Python handl
 2. On your laptop: `export DATAEXPERT_API_KEY=...` and run `python3 python/check_api.py --program 908`. Expect 3 transcripts and 2 decks.
 3. As `all_users_role` in a fresh schema, run worksheets 01 through 09 in order, then 10 and 11.
 4. In step 3, expect `transcripts: 3`, `slide_decks_uploaded: 2`, and no `ERROR` rows in `ingest_log`.
-5. In step 4, expect about 78 chunks, a positive overlap, and zero lost cues. The marker approach assumes the splitter keeps line breaks between lines; if a chunk has no `[[n]]` marker, it drops out of the join, and the lost-cue query shows the gap.
+5. In step 4, expect a positive overlap (up to about 200 characters) and zero rows from the "no position" and "gaps" queries. Chunk times are estimated from position in the text, not read from cues. If a chunk has no position, the splitter changed the text, and that chunk has no time, so it can't match a transcript label in step 9. Also check that the step 9 existence check still returns zero rows: the labeled time windows are narrow, and the estimated times can drift.
 6. In step 5, expect 52 pages and no parse errors.
 7. In step 9, the existence check returns zero rows and `retrieval_scores` has `VECTOR` and `CORTEX_SEARCH` rows.
 8. Note the run time and credits for each step so you can set class expectations.

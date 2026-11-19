@@ -10,7 +10,8 @@ CREATE OR REPLACE TABLE search_corpus AS
 SELECT chunk_id                         AS source_id,
        'transcript'                     AS source_type,
        lesson_id, lesson_slug, lesson_title,
-       lesson_title || ', transcript ' || fmt_ts(start_seconds) || '-' || fmt_ts(end_seconds)
+       -- Times are estimated from position in the text (step 4), hence "about".
+       lesson_title || ', transcript about ' || fmt_ts(start_seconds) || '-' || fmt_ts(end_seconds)
                                         AS citation,
        'Lesson: ' || lesson_title || '\n' || chunk_text AS search_text,
        start_seconds, end_seconds,

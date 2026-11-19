@@ -2,11 +2,11 @@
 
 Pull your boot camp's lesson transcripts, slide decks, and academy FAQs from the DataExpert.io content API into Snowflake. Then make them searchable with citations back to the exact recording time or slide page.
 
-You will chunk transcripts without losing their timestamps and parse each slide PDF into one row per page that keeps the PDF's metadata. Then you'll embed everything, build a Cortex Search service, answer questions with cited sources, and measure which retrieval method finds the right source. An image path embeds whole slide images, so text queries can find charts and diagrams that have little text.
+You will chunk full transcripts into overlapping pieces with estimated recording times and parse each slide PDF into one row per page that keeps the PDF's metadata. Then you'll embed everything, build a Cortex Search service, answer questions with cited sources, and measure which retrieval method finds the right source. An image path embeds whole slide images, so text queries can find charts and diagrams that have little text.
 
 ```text
 DataExpert API ──► ingestion procedures ──► api_responses, lesson_transcripts, @lesson_slides
-transcript cues ─► SPLIT_TEXT_RECURSIVE_CHARACTER ─► transcript_chunks (with start/end times)
+transcript text ─► SPLIT_TEXT_RECURSIVE_CHARACTER ─► transcript_chunks (with estimated times)
 slide PDFs ──────► AI_PARSE_DOCUMENT (page_split) ─► slide_pages (with PDF metadata)
 chunks + pages + FAQs ─► search_corpus ─► AI_EMBED vectors and a Cortex Search service
 question ─► Cortex Search ─► AI_COMPLETE ─► answer with [n] citations
@@ -20,7 +20,7 @@ slide pages ─► rendered images ─► AI_MULTI_EMBED ─► text-to-image se
 | 1 | [sql/01_setup.sql](sql/01_setup.sql) | Schema, stages, tables, and catalog views | No |
 | 2 | [sql/02_ingest_procedures.sql](sql/02_ingest_procedures.sql) | `ingest_catalog` and `ingest_lessons` procedures | No |
 | 3 | [sql/03_ingest.sql](sql/03_ingest.sql) | Catalog, transcripts, and slide PDFs in Snowflake | No |
-| 4 | [sql/04_chunk_transcripts.sql](sql/04_chunk_transcripts.sql) | Overlapping transcript chunks with timestamps | No |
+| 4 | [sql/04_chunk_transcripts.sql](sql/04_chunk_transcripts.sql) | Overlapping chunks of each full transcript, with estimated times | No |
 | 5 | [sql/05_parse_slides.sql](sql/05_parse_slides.sql) | One row per slide page with its PDF's metadata | Yes, once per deck |
 | 6 | [sql/06_build_corpus_and_embed.sql](sql/06_build_corpus_and_embed.sql) | One corpus of chunks, pages, and FAQs, plus vectors | Yes, once per row |
 | 7 | [sql/07_cortex_search.sql](sql/07_cortex_search.sql) | A Cortex Search service, compared with vector search | Yes |
@@ -103,17 +103,17 @@ It requests a transcript for every lesson and slides for every lesson the catalo
 
 The remaining queries show the counts by status, the transcripts and their cues, and each deck's PDF metadata and stage path. Investigate any `ERROR` row before you continue.
 
-## Step 4: chunk transcripts and keep the timestamps
+## Step 4: chunk the full transcripts
 
 Run [sql/04_chunk_transcripts.sql](sql/04_chunk_transcripts.sql).
 
-Each transcript arrives as full text plus about a thousand cues: lines of a few seconds each, with start and end times. `SPLIT_TEXT_RECURSIVE_CHARACTER` only sees text, so a chunk of the full text can't tell you where in the recording it came from. The worksheet keeps that information:
+Each transcript arrives as one long, punctuated string (`transcript_text`). The worksheet splits that string directly; it does not use the cues.
 
-1. It writes each cue on its own line with a marker: `[[412]] so like don't transcribe MP4 files`.
-2. It splits on line breaks with `SPLIT_TEXT_RECURSIVE_CHARACTER(text, 'none', 1800, 300, ['\n', ' ', ''])`. Both numbers are characters, not tokens.
-3. It reads the markers in each chunk back with `REGEXP_SUBSTR_ALL`, joins the first and last cue to get start and end times, and strips the markers from the text.
+1. It collapses repeated spaces, so every chunk can be found again in the original text.
+2. It splits with `SPLIT_TEXT_RECURSIVE_CHARACTER(text, 'none', 1500, 200)`. Both numbers are characters, not tokens: 1,500 characters is roughly 300 tokens or 90 seconds of speech, and the 200-character overlap means a sentence on a boundary appears whole in at least one chunk.
+3. It finds where each chunk starts with `POSITION` and estimates its start and end times from that position and the lesson's duration. A chunk that starts 40% of the way through the text starts about 40% of the way through the recording. The estimate can be off by tens of seconds, so citations say "about".
 
-For program 908 this produces about 78 chunks of roughly 1,450 characters each, about 90 seconds of speech per chunk. Neighboring chunks share about six cues. Check the inspection queries: every chunk has a time range, the overlap is positive, and the lost-cue query returns zero rows. The last query splits the punctuated full text with no overlap so you can see chunks that end mid-sentence and have no time.
+Check the inspection queries: every chunk has a time range, neighboring chunks overlap by up to about 200 characters, and the "no position" and "gaps" queries return zero rows. The last query splits the same text with no overlap so you can see chunks that end mid-sentence.
 
 ## Step 5: parse slides into pages with PDF metadata
 
