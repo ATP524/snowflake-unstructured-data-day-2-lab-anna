@@ -24,14 +24,14 @@ SHOW CORTEX SEARCH SERVICES LIKE 'course_search';
 -- inside the JSON to ask something else.
 SELECT r.index + 1 AS result_rank,
        r.value:source_type::VARCHAR AS source_type,
-       r.value:citation::VARCHAR AS citation,
+    r.value:citation::VARCHAR AS citation,
        LEFT(r.value:search_text::VARCHAR, 220) AS preview
 FROM TABLE(FLATTEN(INPUT => PARSE_JSON(SNOWFLAKE.CORTEX.SEARCH_PREVIEW(
     'course_search',
     '{"query": "Why should I convert video to MP3 before transcribing it?",
       "columns": ["source_id", "source_type", "citation", "search_text"],
       "limit": 5}'
-)):results)) r;
+    )):results)) r;
 
 -- 7c. Filter with attributes: the same question, slides only.
 SELECT r.index + 1 AS result_rank,
@@ -43,7 +43,7 @@ FROM TABLE(FLATTEN(INPUT => PARSE_JSON(SNOWFLAKE.CORTEX.SEARCH_PREVIEW(
       "columns": ["source_id", "citation", "search_text"],
       "filter": {"@eq": {"source_type": "slide"}},
       "limit": 5}'
-)):results)) r;
+    )):results)) r;
 
 -- 7d. Exact terms are where keyword matching helps. Compare both rankings for
 -- a query with a function name in it.
@@ -52,25 +52,25 @@ SET question = 'What does AI_PARSE_DOCUMENT LAYOUT mode do?';
 WITH q AS (
     SELECT AI_EMBED('snowflake-arctic-embed-l-v2.0', 'query: ' || $question) AS v
 ),
-vector_rank AS (
-    SELECT c.citation,
-           ROW_NUMBER() OVER (ORDER BY VECTOR_COSINE_SIMILARITY(e.embedding, q.v) DESC) AS rnk
-    FROM text_embeddings e
-    JOIN search_corpus c ON c.source_id = e.source_id
-    CROSS JOIN q
-    QUALIFY rnk <= 5
-),
-search_rank AS (
-    SELECT r.value:citation::VARCHAR AS citation, r.index + 1 AS rnk
-    FROM TABLE(FLATTEN(INPUT => PARSE_JSON(SNOWFLAKE.CORTEX.SEARCH_PREVIEW(
-        'course_search',
-        '{"query": "What does AI_PARSE_DOCUMENT LAYOUT mode do?",
-          "columns": ["citation"], "limit": 5}'
+     vector_rank AS (
+         SELECT c.citation,
+                ROW_NUMBER() OVER (ORDER BY VECTOR_COSINE_SIMILARITY(e.embedding, q.v) DESC) AS rnk
+         FROM text_embeddings e
+                  JOIN search_corpus c ON c.source_id = e.source_id
+                  CROSS JOIN q
+             QUALIFY rnk <= 5
+    ),
+    search_rank AS (
+SELECT r.value:citation::VARCHAR AS citation, r.index + 1 AS rnk
+FROM TABLE(FLATTEN(INPUT => PARSE_JSON(SNOWFLAKE.CORTEX.SEARCH_PREVIEW(
+    'course_search',
+    '{"query": "What does AI_PARSE_DOCUMENT LAYOUT mode do?",
+      "columns": ["citation"], "limit": 5}'
     )):results)) r
-)
+    )
 SELECT COALESCE(v.rnk, s.rnk) AS result_rank,
        v.citation AS vector_only,
        s.citation AS cortex_search
 FROM vector_rank v
-FULL OUTER JOIN search_rank s ON s.rnk = v.rnk
+         FULL OUTER JOIN search_rank s ON s.rnk = v.rnk
 ORDER BY result_rank;

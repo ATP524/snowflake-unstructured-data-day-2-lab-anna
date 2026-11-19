@@ -3,6 +3,7 @@ USE ROLE all_users_role;
 USE DATABASE bootcamp;
 USE SCHEMA student_your_name;  -- Replace with your schema.
 
+
 -- 3a. Land /lesson, /academy, and /program as raw JSON. Expect counts back.
 CALL ingest_catalog();
 
@@ -20,7 +21,7 @@ SELECT p.program_id, p.program_name,
        COUNT(*) AS lessons,
        COUNT_IF(l.has_slides) AS lessons_with_slides
 FROM lessons l
-LEFT JOIN programs p ON p.program_id = l.program_id
+         LEFT JOIN programs p ON p.program_id = l.program_id
 GROUP BY p.program_id, p.program_name
 ORDER BY lessons DESC;
 
@@ -36,14 +37,6 @@ ORDER BY sort_order, lesson_id;
 -- MISSING. Program 908 takes about a minute.
 CALL ingest_lessons($program_id, 40);
 
--- 3e. Check what arrived.
-SELECT endpoint, status, COUNT(*) AS lessons
-FROM ingest_log
-WHERE run_id = (SELECT run_id FROM ingest_log
-                WHERE endpoint IN ('transcript', 'slides')
-                ORDER BY logged_at DESC LIMIT 1)
-GROUP BY endpoint, status
-ORDER BY endpoint, status;
 
 SELECT lesson_slug, lesson_title, cue_count,
        fmt_ts(duration_seconds) AS duration,
@@ -55,12 +48,12 @@ ORDER BY lesson_slug;
 SELECT lesson_slug,
        c.index AS cue_index,
        c.value:start::FLOAT AS start_seconds,
-       c.value:end::FLOAT AS end_seconds,
-       c.value:text::VARCHAR AS cue_text
+    c.value:end::FLOAT AS end_seconds,
+    c.value:text::VARCHAR AS cue_text
 FROM lesson_transcripts t,
      LATERAL FLATTEN(INPUT => t.transcript:cues) c
 ORDER BY lesson_slug, cue_index
-LIMIT 20;
+    LIMIT 20;
 
 -- PDF metadata travels with every slide later: lesson, file, hash, author, dates.
 SELECT lesson_slug, source_filename, pdf_title, pdf_author, pdf_page_count,
@@ -70,6 +63,3 @@ ORDER BY lesson_slug;
 
 ALTER STAGE lesson_slides REFRESH;
 SELECT relative_path, size, last_modified FROM DIRECTORY(@lesson_slides);
-
--- Any errors? Investigate them before moving on.
-SELECT * FROM ingest_log WHERE status = 'ERROR' ORDER BY logged_at DESC;

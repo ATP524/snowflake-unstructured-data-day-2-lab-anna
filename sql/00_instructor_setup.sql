@@ -9,6 +9,8 @@ CREATE SCHEMA IF NOT EXISTS course_integrations;
 USE SCHEMA course_integrations;
 
 -- The API host plus the S3 bucket that /slides redirects to with a presigned URL.
+-- The video path assumes /video redirects to the same bucket. If
+-- check_api.py --videos shows another host, add it here and to VIDEO_HOSTS.
 CREATE OR REPLACE NETWORK RULE dataexpert_api_hosts
     MODE = EGRESS
     TYPE = HOST_PORT
@@ -24,7 +26,8 @@ CREATE OR REPLACE EXTERNAL ACCESS INTEGRATION dataexpert_api_access
 
 GRANT USAGE ON INTEGRATION dataexpert_api_access TO ROLE all_users_role;
 
--- Cortex functions: AI_PARSE_DOCUMENT, AI_EMBED, AI_MULTI_EMBED, AI_COMPLETE,
+-- Cortex functions: AI_PARSE_DOCUMENT, AI_EMBED (text and images),
+-- AI_MULTI_EMBED (video), AI_COMPLETE,
 -- SPLIT_TEXT_RECURSIVE_CHARACTER, and Cortex Search.
 GRANT DATABASE ROLE SNOWFLAKE.CORTEX_USER TO ROLE all_users_role;
 
@@ -35,8 +38,10 @@ GRANT CREATE SCHEMA ON DATABASE bootcamp TO ROLE all_users_role;
 -- Replace with the assigned warehouse. Cortex Search also uses it for refreshes.
 GRANT USAGE ON WAREHOUSE COURSE_WAREHOUSE TO ROLE all_users_role;
 
--- Optional image path: AI_MULTI_EMBED runs natively in AWS US East 1. In other
--- regions it needs cross-region inference. Enable that only with approval:
+-- Optional image path: AI_EMBED with images (voyage-multimodal-3) runs natively
+-- in AWS US West 2, AWS US East 1, AWS Europe Central 1, and Azure West Europe.
+-- Optional video path: AI_MULTI_EMBED runs natively in AWS US East 1 only.
+-- In other regions both need cross-region inference. Enable that only with approval:
 -- ALTER ACCOUNT SET CORTEX_ENABLED_CROSS_REGION = 'ANY_REGION';
 
 -- Rehearsal checks, as all_users_role in a fresh schema:

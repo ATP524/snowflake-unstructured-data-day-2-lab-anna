@@ -6,6 +6,7 @@ from an environment variable so it never lands in shell history or files:
     read -s DATAEXPERT_API_KEY && export DATAEXPERT_API_KEY
     python3 python/check_api.py                    # catalog summary
     python3 python/check_api.py --program 908      # plus transcripts/slides
+    python3 python/check_api.py --program 908 --videos   # plus video headers
 """
 import argparse
 import os
@@ -19,6 +20,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--program", type=int, help="program_id to check lesson by lesson")
     parser.add_argument("--max-lessons", type=int, default=40)
+    parser.add_argument("--videos", action="store_true",
+                        help="also probe /lesson/<slug>/video (headers only, no download)")
     args = parser.parse_args()
 
     key = os.environ.get("DATAEXPERT_API_KEY", "")
@@ -60,8 +63,21 @@ def main():
             if deck:
                 slides = f"{deck['filename']} ({len(deck['bytes']) / 1e6:.1f} MB)"
                 totals["decks"] += 1
-        print(f"  {lesson['slug'][:55]:<55} transcript: {transcript:<18} slides: {slides}")
-    print(f"\n{totals['transcripts']} transcripts and {totals['decks']} slide decks available")
+        video = "-"
+        if args.videos:
+            try:
+                found = client.probe_video(lesson["slug"])
+            except (ValueError, RuntimeError) as exc:
+                found, video = None, f"ERROR {exc}"
+            if found:
+                size = f"{found['bytes'] / 1e6:.0f} MB" if found["bytes"] else "size unknown"
+                host = found["source_url"].split("/")[2]
+                video = f"{found['filename']} ({size}, {found['content_type']}, from {host})"
+                totals["videos"] += 1
+        print(f"  {lesson['slug'][:55]:<55} transcript: {transcript:<18} slides: {slides:<24}"
+              + (f" video: {video}" if args.videos else ""))
+    print(f"\n{totals['transcripts']} transcripts and {totals['decks']} slide decks available"
+          + (f", {totals['videos']} videos" if args.videos else ""))
 
 
 if __name__ == "__main__":

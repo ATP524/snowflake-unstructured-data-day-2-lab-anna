@@ -18,10 +18,11 @@ CREATE OR REPLACE PROCEDURE ingest_catalog()
   EXECUTE AS CALLER
 AS
 $$
-"""Ingest DataExpert.io lessons, transcripts, and slide PDFs into Snowflake.
+"""Ingest DataExpert.io lessons, transcripts, slide PDFs, and videos into Snowflake.
 
 These handlers run inside Python stored procedures created by
-sql/02_ingest_procedures.sql (generated from this file by build_sql.py).
+sql/02_ingest_procedures.sql and sql/12_video_procedure.sql (both generated
+from this file by build_sql.py).
 The API key comes from the Snowflake secret bound to the alias
 'dataexpert_api_key'. It is sent only as a Bearer header to www.dataexpert.io.
 It is never written to a table, a log, or a URL, and never sent to the slide
@@ -30,7 +31,9 @@ storage host.
 import hashlib
 import io
 import json
+import os
 import re
+import tempfile
 import time
 import uuid
 from urllib.parse import unquote, urlparse
@@ -42,11 +45,25 @@ API_HOST = "www.dataexpert.io"
 # Slide requests redirect to presigned URLs on this bucket. The instructor's
 # network rule must allow the same host.
 SLIDE_HOSTS = frozenset({"techcreator.s3.us-west-2.amazonaws.com"})
+# Video requests are assumed to redirect to the same bucket as slides. If they
+# redirect somewhere else, the download fails and names the host: add it here
+# and to the instructor's network rule.
+VIDEO_HOSTS = SLIDE_HOSTS
 SECRET_ALIAS = "dataexpert_api_key"
 SLIDE_STAGE = "@lesson_slides"
+VIDEO_STAGE = "@lesson_videos"
 USER_AGENT = "snowflake-unstructured-data-day-2-lab"
 
 MAX_PDF_BYTES = 100 * 1024 * 1024  # AI_PARSE_DOCUMENT input limit
+# AI_MULTI_EMBED accepts videos up to 6 GB and 4 hours. The cap stays below
+# that and also bounds the procedure's temporary disk use.
+MAX_VIDEO_BYTES = 5 * 1024 * 1024 * 1024
+VIDEO_TYPES = {
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+    "video/x-matroska": ".mkv",
+}
 MAX_LESSONS = 100
 REQUEST_PAUSE_SECONDS = 0.25
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
@@ -156,6 +173,105 @@ class ApiClient:
             "filename": safe_filename(filename_path),
         }
 
+    def _open_video(self, slug):
+        """Return (response, source_url, url_path) for a lesson's video, or None."""
+        api_url = f"{API_BASE}/lesson/{slug}/video"
+        response = self._get(api_url, {**self.api_headers, "Accept": "video/*"}, stream=True)
+        time.sleep(self.pause_seconds)
+        self._check_auth(response)
+        if response.status_code == 404:
+            response.close()
+            return None
+        source_url, url_path = api_url, urlparse(api_url).path
+        if response.status_code in REDIRECT_STATUS:
+            location = response.headers.get("Location", "")
+            response.close()
+            target = urlparse(location)
+            if target.scheme != "https" or target.hostname not in VIDEO_HOSTS:
+                raise ValueError(
+                    f"Unexpected video redirect host: {target.hostname!r}. Add it to "
+                    "VIDEO_HOSTS and to the instructor's network rule."
+                )
+            # The presigned URL carries its own signature. Send no API key.
+            response = self._get(
+                location, {"Accept": "video/*", "User-Agent": USER_AGENT}, stream=True,
+            )
+            source_url = f"https://{target.hostname}{target.path}"  # Drop the signature.
+            url_path = target.path
+        if response.status_code != 200:
+            response.close()
+            raise RuntimeError(f"Video download failed with HTTP {response.status_code}")
+        return response, source_url, url_path
+
+    def probe_video(self, slug):
+        """Describe a lesson's video without downloading it, or return None."""
+        opened = self._open_video(slug)
+        if opened is None:
+            return None
+        response, source_url, url_path = opened
+        response.close()
+        size = response.headers.get("Content-Length")
+        return {
+            "source_url": source_url,
+            "filename": safe_video_filename(url_path, response.headers.get("Content-Type")),
+            "content_type": response.headers.get("Content-Type"),
+            "bytes": int(size) if size and size.isdigit() else None,
+        }
+
+    def download_video(self, slug, directory):
+        """Stream a lesson's video into directory, or return None when it has none.
+
+        Videos can be gigabytes, so they go to a temporary file, never into memory.
+        """
+        opened = self._open_video(slug)
+        if opened is None:
+            return None
+        response, source_url, url_path = opened
+        content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip()
+        filename = safe_video_filename(url_path, content_type)
+        path = os.path.join(directory, filename)
+        digest, size, head = hashlib.sha256(), 0, b""
+        try:
+            with open(path, "wb") as out:
+                for part in response.iter_content(chunk_size=1024 * 1024):
+                    if not part:
+                        continue
+                    size += len(part)
+                    if size > MAX_VIDEO_BYTES:
+                        raise ValueError(
+                            f"Video exceeds the {MAX_VIDEO_BYTES // 1024 ** 3} GB limit"
+                        )
+                    if len(head) < 16:
+                        head += part[:16 - len(head)]
+                    digest.update(part)
+                    out.write(part)
+        finally:
+            response.close()
+        if not looks_like_video(head):
+            raise ValueError("Video response is not an MP4, MOV, WebM, or MKV file")
+        return {
+            "path": path,
+            "filename": filename,
+            "bytes": size,
+            "sha256": digest.hexdigest(),
+            "source_url": source_url,
+            "content_type": content_type or None,
+        }
+
+
+def looks_like_video(head):
+    """MP4 and MOV have an 'ftyp' box at byte 4; WebM and MKV start with EBML."""
+    return head[4:8] == b"ftyp" or head[:4] == b"\x1aE\xdf\xa3"
+
+
+def safe_video_filename(url_path, content_type=None):
+    name = unquote(url_path.rsplit("/", 1)[-1])
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    extension = VIDEO_TYPES.get((content_type or "").split(";")[0].strip(), ".mp4")
+    if not name.lower().endswith(tuple(VIDEO_TYPES.values())):
+        name = f"video{extension}"
+    return name[-120:]
+
 
 def read_capped(response, limit):
     parts, size = [], 0
@@ -225,14 +341,6 @@ def pdf_metadata(data):
         return {"metadata_error": str(exc)[:500]}
 
 
-def log(session, run_id, slug, endpoint, status, http_status=None, detail=""):
-    session.sql(
-        """INSERT INTO ingest_log (run_id, lesson_slug, endpoint, status, http_status, detail)
-           SELECT ?, ?, ?, ?, ?, ?""",
-        params=[run_id, slug, endpoint, status, http_status, str(detail)[:1000]],
-    ).collect()
-
-
 def save_transcript(session, run_id, lesson, payload):
     transcript = (payload or {}).get("transcript") or {}
     cues = transcript.get("cues") or []
@@ -287,22 +395,20 @@ def save_slides(session, run_id, lesson, slides):
     return deck_id, True
 
 
-def ingest_catalog(session, client=None):
+def ingest_catalog(session):
     """Land the lesson, academy, and program responses as raw VARIANT rows."""
-    client = client or ApiClient(get_api_key())
+    client = ApiClient(get_api_key())
     run_id = uuid.uuid4().hex
     summary = {"run_id": run_id}
     for endpoint in CATALOG_ENDPOINTS:
         path = f"/{endpoint}"
         status, payload = client.get_json(path)
         if status != 200:
-            log(session, run_id, None, path, "ERROR", status, "Catalog request failed")
             raise RuntimeError(f"GET /api/v1{path} returned HTTP {status}")
         session.sql(
             "INSERT INTO api_responses (run_id, endpoint, payload) SELECT ?, ?, PARSE_JSON(?)",
             params=[run_id, f"/api/v1{path}", json.dumps(payload)],
         ).collect()
-        log(session, run_id, None, path, "SUCCESS", status)
         summary[endpoint] = "loaded"
     counts = session.sql(
         """SELECT (SELECT COUNT(*) FROM lessons), (SELECT COUNT(*) FROM programs),
@@ -334,14 +440,19 @@ def select_lessons(session, program_id, max_lessons):
     ]
 
 
-def ingest_lessons(session, program_id, max_lessons=40, client=None):
+def ingest_lessons(session, program_id, max_lessons=40):
     """Download transcripts and slide PDFs for one program's lessons."""
     lessons = select_lessons(session, program_id, max_lessons)
-    client = client or ApiClient(get_api_key())
+    client = ApiClient(get_api_key())
     run_id = uuid.uuid4().hex
     summary = {"run_id": run_id, "program_id": int(program_id), "lessons_checked": len(lessons),
                "transcripts": 0, "slide_decks_uploaded": 0, "slide_decks_unchanged": 0,
-               "missing": 0, "errors": 0}
+               "missing": 0, "errors": 0, "error_details": []}
+
+    def error(slug, endpoint, detail):
+        summary["errors"] += 1
+        summary["error_details"].append(f"{slug} {endpoint}: {str(detail)[:200]}")
+
     uploaded = False
     for lesson in lessons:
         slug = lesson["slug"]
@@ -349,46 +460,101 @@ def ingest_lessons(session, program_id, max_lessons=40, client=None):
         try:
             status, payload = client.get_json(path)
             if status == 200:
-                cues = save_transcript(session, run_id, lesson, payload)
-                log(session, run_id, slug, "transcript", "SUCCESS", status, f"{cues} cues")
+                save_transcript(session, run_id, lesson, payload)
                 summary["transcripts"] += 1
             elif status == 404:
-                log(session, run_id, slug, "transcript", "MISSING", status)
                 summary["missing"] += 1
             else:
-                log(session, run_id, slug, "transcript", "ERROR", status, "Unexpected status")
-                summary["errors"] += 1
+                error(slug, "transcript", f"HTTP {status}")
         except ApiAuthError:
             raise
         except Exception as exc:
-            log(session, run_id, slug, "transcript", "ERROR", None, exc)
-            summary["errors"] += 1
+            error(slug, "transcript", exc)
 
         if lesson["has_slides"] is False:
-            log(session, run_id, slug, "slides", "SKIPPED", None, "Catalog has_slides is false")
             continue
         try:
             slides = client.get_slides(slug)
             if slides is None:
-                log(session, run_id, slug, "slides", "MISSING", 404)
                 summary["missing"] += 1
                 continue
-            deck_id, is_new = save_slides(session, run_id, lesson, slides)
+            _, is_new = save_slides(session, run_id, lesson, slides)
             if is_new:
                 uploaded = True
                 summary["slide_decks_uploaded"] += 1
-                log(session, run_id, slug, "slides", "SUCCESS", 200,
-                    f"deck {deck_id}, {len(slides['bytes'])} bytes")
             else:
                 summary["slide_decks_unchanged"] += 1
-                log(session, run_id, slug, "slides", "UNCHANGED", 200, f"deck {deck_id}")
         except ApiAuthError:
             raise
         except Exception as exc:
-            log(session, run_id, slug, "slides", "ERROR", None, exc)
-            summary["errors"] += 1
+            error(slug, "slides", exc)
     if uploaded:
         session.sql("ALTER STAGE lesson_slides REFRESH").collect()
+    return summary
+
+
+def save_video(session, run_id, lesson, video):
+    """Stage a new video version; skip the upload when the bytes are unchanged."""
+    slug = lesson["slug"]
+    video_id = video["sha256"][:16]
+    existing = session.sql(
+        "SELECT COUNT(*) FROM lesson_videos WHERE lesson_slug = ? AND sha256 = ?",
+        params=[slug, video["sha256"]],
+    ).collect()[0][0]
+    if existing:
+        return video_id, False
+    stage_dir = f"{slug}/{video_id}"
+    session.sql(f"REMOVE {VIDEO_STAGE}/{slug}/").collect()  # Older video versions.
+    session.file.put(video["path"], f"{VIDEO_STAGE}/{stage_dir}",
+                     auto_compress=False, overwrite=True)
+    session.sql("DELETE FROM lesson_videos WHERE lesson_slug = ?", params=[slug]).collect()
+    session.sql(
+        """INSERT INTO lesson_videos
+             (run_id, video_id, lesson_id, lesson_slug, lesson_title, source_url,
+              source_filename, stage_path, content_type, file_bytes, sha256)
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?""",
+        params=[run_id, video_id, lesson["lesson_id"], slug, lesson["title"],
+                video["source_url"], video["filename"], f"{stage_dir}/{video['filename']}",
+                video["content_type"], video["bytes"], video["sha256"]],
+    ).collect()
+    return video_id, True
+
+
+def ingest_videos(session, program_id, max_lessons=40):
+    """Download lesson videos for one program into @lesson_videos.
+
+    Each video is streamed to a temporary file, hashed, staged, and deleted
+    before the next one, so only one video is on local disk at a time. An
+    unchanged video is downloaded again to hash it, but not re-uploaded.
+    """
+    lessons = select_lessons(session, program_id, max_lessons)
+    client = ApiClient(get_api_key())
+    run_id = uuid.uuid4().hex
+    summary = {"run_id": run_id, "program_id": int(program_id), "lessons_checked": len(lessons),
+               "videos_uploaded": 0, "videos_unchanged": 0, "missing": 0,
+               "errors": 0, "error_details": []}
+    uploaded = False
+    for lesson in lessons:
+        slug = lesson["slug"]
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                video = client.download_video(slug, directory)
+                if video is None:
+                    summary["missing"] += 1
+                    continue
+                _, is_new = save_video(session, run_id, lesson, video)
+            if is_new:
+                uploaded = True
+                summary["videos_uploaded"] += 1
+            else:
+                summary["videos_unchanged"] += 1
+        except ApiAuthError:
+            raise
+        except Exception as exc:
+            summary["errors"] += 1
+            summary["error_details"].append(f"{slug} video: {str(exc)[:200]}")
+    if uploaded:
+        session.sql("ALTER STAGE lesson_videos REFRESH").collect()
     return summary
 $$;
 
@@ -403,10 +569,11 @@ CREATE OR REPLACE PROCEDURE ingest_lessons(program_id NUMBER, max_lessons NUMBER
   EXECUTE AS CALLER
 AS
 $$
-"""Ingest DataExpert.io lessons, transcripts, and slide PDFs into Snowflake.
+"""Ingest DataExpert.io lessons, transcripts, slide PDFs, and videos into Snowflake.
 
 These handlers run inside Python stored procedures created by
-sql/02_ingest_procedures.sql (generated from this file by build_sql.py).
+sql/02_ingest_procedures.sql and sql/12_video_procedure.sql (both generated
+from this file by build_sql.py).
 The API key comes from the Snowflake secret bound to the alias
 'dataexpert_api_key'. It is sent only as a Bearer header to www.dataexpert.io.
 It is never written to a table, a log, or a URL, and never sent to the slide
@@ -415,7 +582,9 @@ storage host.
 import hashlib
 import io
 import json
+import os
 import re
+import tempfile
 import time
 import uuid
 from urllib.parse import unquote, urlparse
@@ -427,11 +596,25 @@ API_HOST = "www.dataexpert.io"
 # Slide requests redirect to presigned URLs on this bucket. The instructor's
 # network rule must allow the same host.
 SLIDE_HOSTS = frozenset({"techcreator.s3.us-west-2.amazonaws.com"})
+# Video requests are assumed to redirect to the same bucket as slides. If they
+# redirect somewhere else, the download fails and names the host: add it here
+# and to the instructor's network rule.
+VIDEO_HOSTS = SLIDE_HOSTS
 SECRET_ALIAS = "dataexpert_api_key"
 SLIDE_STAGE = "@lesson_slides"
+VIDEO_STAGE = "@lesson_videos"
 USER_AGENT = "snowflake-unstructured-data-day-2-lab"
 
 MAX_PDF_BYTES = 100 * 1024 * 1024  # AI_PARSE_DOCUMENT input limit
+# AI_MULTI_EMBED accepts videos up to 6 GB and 4 hours. The cap stays below
+# that and also bounds the procedure's temporary disk use.
+MAX_VIDEO_BYTES = 5 * 1024 * 1024 * 1024
+VIDEO_TYPES = {
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+    "video/x-matroska": ".mkv",
+}
 MAX_LESSONS = 100
 REQUEST_PAUSE_SECONDS = 0.25
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
@@ -541,6 +724,105 @@ class ApiClient:
             "filename": safe_filename(filename_path),
         }
 
+    def _open_video(self, slug):
+        """Return (response, source_url, url_path) for a lesson's video, or None."""
+        api_url = f"{API_BASE}/lesson/{slug}/video"
+        response = self._get(api_url, {**self.api_headers, "Accept": "video/*"}, stream=True)
+        time.sleep(self.pause_seconds)
+        self._check_auth(response)
+        if response.status_code == 404:
+            response.close()
+            return None
+        source_url, url_path = api_url, urlparse(api_url).path
+        if response.status_code in REDIRECT_STATUS:
+            location = response.headers.get("Location", "")
+            response.close()
+            target = urlparse(location)
+            if target.scheme != "https" or target.hostname not in VIDEO_HOSTS:
+                raise ValueError(
+                    f"Unexpected video redirect host: {target.hostname!r}. Add it to "
+                    "VIDEO_HOSTS and to the instructor's network rule."
+                )
+            # The presigned URL carries its own signature. Send no API key.
+            response = self._get(
+                location, {"Accept": "video/*", "User-Agent": USER_AGENT}, stream=True,
+            )
+            source_url = f"https://{target.hostname}{target.path}"  # Drop the signature.
+            url_path = target.path
+        if response.status_code != 200:
+            response.close()
+            raise RuntimeError(f"Video download failed with HTTP {response.status_code}")
+        return response, source_url, url_path
+
+    def probe_video(self, slug):
+        """Describe a lesson's video without downloading it, or return None."""
+        opened = self._open_video(slug)
+        if opened is None:
+            return None
+        response, source_url, url_path = opened
+        response.close()
+        size = response.headers.get("Content-Length")
+        return {
+            "source_url": source_url,
+            "filename": safe_video_filename(url_path, response.headers.get("Content-Type")),
+            "content_type": response.headers.get("Content-Type"),
+            "bytes": int(size) if size and size.isdigit() else None,
+        }
+
+    def download_video(self, slug, directory):
+        """Stream a lesson's video into directory, or return None when it has none.
+
+        Videos can be gigabytes, so they go to a temporary file, never into memory.
+        """
+        opened = self._open_video(slug)
+        if opened is None:
+            return None
+        response, source_url, url_path = opened
+        content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip()
+        filename = safe_video_filename(url_path, content_type)
+        path = os.path.join(directory, filename)
+        digest, size, head = hashlib.sha256(), 0, b""
+        try:
+            with open(path, "wb") as out:
+                for part in response.iter_content(chunk_size=1024 * 1024):
+                    if not part:
+                        continue
+                    size += len(part)
+                    if size > MAX_VIDEO_BYTES:
+                        raise ValueError(
+                            f"Video exceeds the {MAX_VIDEO_BYTES // 1024 ** 3} GB limit"
+                        )
+                    if len(head) < 16:
+                        head += part[:16 - len(head)]
+                    digest.update(part)
+                    out.write(part)
+        finally:
+            response.close()
+        if not looks_like_video(head):
+            raise ValueError("Video response is not an MP4, MOV, WebM, or MKV file")
+        return {
+            "path": path,
+            "filename": filename,
+            "bytes": size,
+            "sha256": digest.hexdigest(),
+            "source_url": source_url,
+            "content_type": content_type or None,
+        }
+
+
+def looks_like_video(head):
+    """MP4 and MOV have an 'ftyp' box at byte 4; WebM and MKV start with EBML."""
+    return head[4:8] == b"ftyp" or head[:4] == b"\x1aE\xdf\xa3"
+
+
+def safe_video_filename(url_path, content_type=None):
+    name = unquote(url_path.rsplit("/", 1)[-1])
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    extension = VIDEO_TYPES.get((content_type or "").split(";")[0].strip(), ".mp4")
+    if not name.lower().endswith(tuple(VIDEO_TYPES.values())):
+        name = f"video{extension}"
+    return name[-120:]
+
 
 def read_capped(response, limit):
     parts, size = [], 0
@@ -610,14 +892,6 @@ def pdf_metadata(data):
         return {"metadata_error": str(exc)[:500]}
 
 
-def log(session, run_id, slug, endpoint, status, http_status=None, detail=""):
-    session.sql(
-        """INSERT INTO ingest_log (run_id, lesson_slug, endpoint, status, http_status, detail)
-           SELECT ?, ?, ?, ?, ?, ?""",
-        params=[run_id, slug, endpoint, status, http_status, str(detail)[:1000]],
-    ).collect()
-
-
 def save_transcript(session, run_id, lesson, payload):
     transcript = (payload or {}).get("transcript") or {}
     cues = transcript.get("cues") or []
@@ -672,22 +946,20 @@ def save_slides(session, run_id, lesson, slides):
     return deck_id, True
 
 
-def ingest_catalog(session, client=None):
+def ingest_catalog(session):
     """Land the lesson, academy, and program responses as raw VARIANT rows."""
-    client = client or ApiClient(get_api_key())
+    client = ApiClient(get_api_key())
     run_id = uuid.uuid4().hex
     summary = {"run_id": run_id}
     for endpoint in CATALOG_ENDPOINTS:
         path = f"/{endpoint}"
         status, payload = client.get_json(path)
         if status != 200:
-            log(session, run_id, None, path, "ERROR", status, "Catalog request failed")
             raise RuntimeError(f"GET /api/v1{path} returned HTTP {status}")
         session.sql(
             "INSERT INTO api_responses (run_id, endpoint, payload) SELECT ?, ?, PARSE_JSON(?)",
             params=[run_id, f"/api/v1{path}", json.dumps(payload)],
         ).collect()
-        log(session, run_id, None, path, "SUCCESS", status)
         summary[endpoint] = "loaded"
     counts = session.sql(
         """SELECT (SELECT COUNT(*) FROM lessons), (SELECT COUNT(*) FROM programs),
@@ -719,14 +991,19 @@ def select_lessons(session, program_id, max_lessons):
     ]
 
 
-def ingest_lessons(session, program_id, max_lessons=40, client=None):
+def ingest_lessons(session, program_id, max_lessons=40):
     """Download transcripts and slide PDFs for one program's lessons."""
     lessons = select_lessons(session, program_id, max_lessons)
-    client = client or ApiClient(get_api_key())
+    client = ApiClient(get_api_key())
     run_id = uuid.uuid4().hex
     summary = {"run_id": run_id, "program_id": int(program_id), "lessons_checked": len(lessons),
                "transcripts": 0, "slide_decks_uploaded": 0, "slide_decks_unchanged": 0,
-               "missing": 0, "errors": 0}
+               "missing": 0, "errors": 0, "error_details": []}
+
+    def error(slug, endpoint, detail):
+        summary["errors"] += 1
+        summary["error_details"].append(f"{slug} {endpoint}: {str(detail)[:200]}")
+
     uploaded = False
     for lesson in lessons:
         slug = lesson["slug"]
@@ -734,45 +1011,100 @@ def ingest_lessons(session, program_id, max_lessons=40, client=None):
         try:
             status, payload = client.get_json(path)
             if status == 200:
-                cues = save_transcript(session, run_id, lesson, payload)
-                log(session, run_id, slug, "transcript", "SUCCESS", status, f"{cues} cues")
+                save_transcript(session, run_id, lesson, payload)
                 summary["transcripts"] += 1
             elif status == 404:
-                log(session, run_id, slug, "transcript", "MISSING", status)
                 summary["missing"] += 1
             else:
-                log(session, run_id, slug, "transcript", "ERROR", status, "Unexpected status")
-                summary["errors"] += 1
+                error(slug, "transcript", f"HTTP {status}")
         except ApiAuthError:
             raise
         except Exception as exc:
-            log(session, run_id, slug, "transcript", "ERROR", None, exc)
-            summary["errors"] += 1
+            error(slug, "transcript", exc)
 
         if lesson["has_slides"] is False:
-            log(session, run_id, slug, "slides", "SKIPPED", None, "Catalog has_slides is false")
             continue
         try:
             slides = client.get_slides(slug)
             if slides is None:
-                log(session, run_id, slug, "slides", "MISSING", 404)
                 summary["missing"] += 1
                 continue
-            deck_id, is_new = save_slides(session, run_id, lesson, slides)
+            _, is_new = save_slides(session, run_id, lesson, slides)
             if is_new:
                 uploaded = True
                 summary["slide_decks_uploaded"] += 1
-                log(session, run_id, slug, "slides", "SUCCESS", 200,
-                    f"deck {deck_id}, {len(slides['bytes'])} bytes")
             else:
                 summary["slide_decks_unchanged"] += 1
-                log(session, run_id, slug, "slides", "UNCHANGED", 200, f"deck {deck_id}")
         except ApiAuthError:
             raise
         except Exception as exc:
-            log(session, run_id, slug, "slides", "ERROR", None, exc)
-            summary["errors"] += 1
+            error(slug, "slides", exc)
     if uploaded:
         session.sql("ALTER STAGE lesson_slides REFRESH").collect()
+    return summary
+
+
+def save_video(session, run_id, lesson, video):
+    """Stage a new video version; skip the upload when the bytes are unchanged."""
+    slug = lesson["slug"]
+    video_id = video["sha256"][:16]
+    existing = session.sql(
+        "SELECT COUNT(*) FROM lesson_videos WHERE lesson_slug = ? AND sha256 = ?",
+        params=[slug, video["sha256"]],
+    ).collect()[0][0]
+    if existing:
+        return video_id, False
+    stage_dir = f"{slug}/{video_id}"
+    session.sql(f"REMOVE {VIDEO_STAGE}/{slug}/").collect()  # Older video versions.
+    session.file.put(video["path"], f"{VIDEO_STAGE}/{stage_dir}",
+                     auto_compress=False, overwrite=True)
+    session.sql("DELETE FROM lesson_videos WHERE lesson_slug = ?", params=[slug]).collect()
+    session.sql(
+        """INSERT INTO lesson_videos
+             (run_id, video_id, lesson_id, lesson_slug, lesson_title, source_url,
+              source_filename, stage_path, content_type, file_bytes, sha256)
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?""",
+        params=[run_id, video_id, lesson["lesson_id"], slug, lesson["title"],
+                video["source_url"], video["filename"], f"{stage_dir}/{video['filename']}",
+                video["content_type"], video["bytes"], video["sha256"]],
+    ).collect()
+    return video_id, True
+
+
+def ingest_videos(session, program_id, max_lessons=40):
+    """Download lesson videos for one program into @lesson_videos.
+
+    Each video is streamed to a temporary file, hashed, staged, and deleted
+    before the next one, so only one video is on local disk at a time. An
+    unchanged video is downloaded again to hash it, but not re-uploaded.
+    """
+    lessons = select_lessons(session, program_id, max_lessons)
+    client = ApiClient(get_api_key())
+    run_id = uuid.uuid4().hex
+    summary = {"run_id": run_id, "program_id": int(program_id), "lessons_checked": len(lessons),
+               "videos_uploaded": 0, "videos_unchanged": 0, "missing": 0,
+               "errors": 0, "error_details": []}
+    uploaded = False
+    for lesson in lessons:
+        slug = lesson["slug"]
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                video = client.download_video(slug, directory)
+                if video is None:
+                    summary["missing"] += 1
+                    continue
+                _, is_new = save_video(session, run_id, lesson, video)
+            if is_new:
+                uploaded = True
+                summary["videos_uploaded"] += 1
+            else:
+                summary["videos_unchanged"] += 1
+        except ApiAuthError:
+            raise
+        except Exception as exc:
+            summary["errors"] += 1
+            summary["error_details"].append(f"{slug} video: {str(exc)[:200]}")
+    if uploaded:
+        session.sql("ALTER STAGE lesson_videos REFRESH").collect()
     return summary
 $$;

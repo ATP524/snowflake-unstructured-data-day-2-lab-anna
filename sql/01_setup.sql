@@ -22,84 +22,75 @@ CREATE STAGE IF NOT EXISTS slide_images
 
 -- Raw JSON from /api/v1/lesson, /api/v1/academy, and /api/v1/program.
 CREATE TABLE IF NOT EXISTS api_responses (
-    run_id      VARCHAR,
-    endpoint    VARCHAR,
-    fetched_at  TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP(),
+                                             run_id      VARCHAR,
+                                             endpoint    VARCHAR,
+                                             fetched_at  TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP(),
     payload     VARIANT
-);
+    );
 
 -- One row per lesson transcript. transcript holds the full API object,
 -- including the timed cues array.
 CREATE TABLE IF NOT EXISTS lesson_transcripts (
-    run_id            VARCHAR,
-    lesson_id         NUMBER,
-    lesson_slug       VARCHAR,
-    lesson_title      VARCHAR,
-    transcript_text   VARCHAR,
-    cue_count         NUMBER,
-    duration_seconds  FLOAT,
-    transcript        VARIANT,
-    fetched_at        TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
-);
+                                                  run_id            VARCHAR,
+                                                  lesson_id         NUMBER,
+                                                  lesson_slug       VARCHAR,
+                                                  lesson_title      VARCHAR,
+                                                  transcript_text   VARCHAR,
+                                                  cue_count         NUMBER,
+                                                  duration_seconds  FLOAT,
+                                                  transcript        VARIANT,
+                                                  fetched_at        TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
+    );
 
 -- One row per staged slide PDF. deck_id is the first 16 hex characters of the
 -- file's SHA-256, so a changed deck gets a new ID and new page IDs.
 CREATE TABLE IF NOT EXISTS slide_decks (
-    run_id           VARCHAR,
-    deck_id          VARCHAR,
-    lesson_id        NUMBER,
-    lesson_slug      VARCHAR,
-    lesson_title     VARCHAR,
-    source_url       VARCHAR,       -- Storage URL without its expiring signature
-    source_filename  VARCHAR,
-    stage_path       VARCHAR,       -- Path inside @lesson_slides
-    file_bytes       NUMBER,
-    sha256           VARCHAR,
-    pdf_title        VARCHAR,       -- From the PDF's document information
-    pdf_author       VARCHAR,
-    pdf_page_count   NUMBER,
-    pdf_created_at   TIMESTAMP_TZ,
-    pdf_metadata     VARIANT,
-    fetched_at       TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
-);
+                                           run_id           VARCHAR,
+                                           deck_id          VARCHAR,
+                                           lesson_id        NUMBER,
+                                           lesson_slug      VARCHAR,
+                                           lesson_title     VARCHAR,
+                                           source_url       VARCHAR,       -- Storage URL without its expiring signature
+                                           source_filename  VARCHAR,
+                                           stage_path       VARCHAR,       -- Path inside @lesson_slides
+                                           file_bytes       NUMBER,
+                                           sha256           VARCHAR,
+                                           pdf_title        VARCHAR,       -- From the PDF's document information
+                                           pdf_author       VARCHAR,
+                                           pdf_page_count   NUMBER,
+                                           pdf_created_at   TIMESTAMP_TZ,
+                                           pdf_metadata     VARIANT,
+                                           fetched_at       TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
+    );
 
-CREATE TABLE IF NOT EXISTS ingest_log (
-    run_id       VARCHAR,
-    lesson_slug  VARCHAR,
-    endpoint     VARCHAR,
-    status       VARCHAR,   -- SUCCESS, MISSING, SKIPPED, UNCHANGED, ERROR
-    http_status  NUMBER,
-    detail       VARCHAR,
-    logged_at    TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
-);
 
 -- Written by render_slide_images() in the image path (steps 10 and 11).
 CREATE TABLE IF NOT EXISTS slide_images (
-    slide_id     VARCHAR,
-    deck_id      VARCHAR,
-    page_index   NUMBER,      -- Zero-based, matching AI_PARSE_DOCUMENT
-    page_number  NUMBER,      -- One-based, as people cite pages
-    image_path   VARCHAR,     -- Path inside @slide_images
-    width_px     NUMBER,
-    height_px    NUMBER,
-    image_bytes  NUMBER,
-    rendered_at  TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
-);
+                                            slide_id     VARCHAR,
+                                            deck_id      VARCHAR,
+                                            page_index   NUMBER,      -- Zero-based, matching AI_PARSE_DOCUMENT
+                                            page_number  NUMBER,      -- One-based, as people cite pages
+                                            image_path   VARCHAR,     -- Path inside @slide_images
+                                            width_px     NUMBER,
+                                            height_px    NUMBER,
+                                            image_bytes  NUMBER,
+                                            rendered_at  TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
+    );
 
 -- Written by ask_course() and the evaluation steps.
 CREATE TABLE IF NOT EXISTS ask_log (
-    asked_at      TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP(),
+                                       asked_at      TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP(),
     question      VARCHAR,
     answer_model  VARCHAR,
     answer        VARCHAR,
     sources       VARIANT
-);
+    );
 
 CREATE TABLE IF NOT EXISTS retrieval_results (
-    method       VARCHAR,     -- VECTOR, CORTEX_SEARCH, or IMAGE
-    question_id  VARCHAR,
-    result_rank  NUMBER,
-    source_id    VARCHAR
+                                                 method       VARCHAR,     -- VECTOR, CORTEX_SEARCH, or IMAGE
+                                                 question_id  VARCHAR,
+                                                 result_rank  NUMBER,
+                                                 source_id    VARCHAR
 );
 
 ------------------------------------------------------------------------------
@@ -109,42 +100,42 @@ CREATE TABLE IF NOT EXISTS retrieval_results (
 CREATE OR REPLACE VIEW latest_api_responses AS
 SELECT *
 FROM api_responses
-QUALIFY ROW_NUMBER() OVER (PARTITION BY endpoint ORDER BY fetched_at DESC) = 1;
+         QUALIFY ROW_NUMBER() OVER (PARTITION BY endpoint ORDER BY fetched_at DESC) = 1;
 
 CREATE OR REPLACE VIEW programs AS
 SELECT p.value:program_id::NUMBER     AS program_id,
-       p.value:name::VARCHAR          AS program_name,
-       p.value:slug::VARCHAR          AS program_slug,
-       p.value:description::VARCHAR   AS description,
-       p.value:is_active::BOOLEAN     AS is_active,
-       p.value:start_date::DATE       AS start_date,
-       p.value:end_date::DATE         AS end_date
+    p.value:name::VARCHAR          AS program_name,
+    p.value:slug::VARCHAR          AS program_slug,
+    p.value:description::VARCHAR   AS description,
+    p.value:is_active::BOOLEAN     AS is_active,
+    p.value:start_date::DATE       AS start_date,
+    p.value:end_date::DATE         AS end_date
 FROM latest_api_responses r,
      LATERAL FLATTEN(INPUT => r.payload:programs) p
 WHERE r.endpoint = '/api/v1/program';
 
 CREATE OR REPLACE VIEW lessons AS
 SELECT l.value:lesson_id::NUMBER          AS lesson_id,
-       l.value:slug::VARCHAR              AS slug,
-       l.value:title::VARCHAR             AS title,
-       l.value:description::VARCHAR       AS description,
-       l.value:program_id::NUMBER         AS program_id,
-       l.value:module_id::NUMBER          AS module_id,
-       TRIM(l.value:module_name::VARCHAR) AS module_name,
+    l.value:slug::VARCHAR              AS slug,
+    l.value:title::VARCHAR             AS title,
+    l.value:description::VARCHAR       AS description,
+    l.value:program_id::NUMBER         AS program_id,
+    l.value:module_id::NUMBER          AS module_id,
+    TRIM(l.value:module_name::VARCHAR) AS module_name,
        l.value:sort_order::NUMBER         AS sort_order,
-       l.value:has_slides::BOOLEAN        AS has_slides,
-       l.value:duration_seconds::NUMBER   AS duration_seconds,
-       l.value:date_recorded::VARCHAR     AS date_recorded
+    l.value:has_slides::BOOLEAN        AS has_slides,
+    l.value:duration_seconds::NUMBER   AS duration_seconds,
+    l.value:date_recorded::VARCHAR     AS date_recorded
 FROM latest_api_responses r,
      LATERAL FLATTEN(INPUT => r.payload:lessons) l
 WHERE r.endpoint = '/api/v1/lesson';
 
 CREATE OR REPLACE VIEW academy_faqs AS
 SELECT f.value:faq_id::NUMBER       AS faq_id,
-       f.value:program_id::NUMBER   AS program_id,
-       f.value:question::VARCHAR    AS question,
-       f.value:answer::VARCHAR      AS answer,
-       f.value:sort_order::NUMBER   AS sort_order
+    f.value:program_id::NUMBER   AS program_id,
+    f.value:question::VARCHAR    AS question,
+    f.value:answer::VARCHAR      AS answer,
+    f.value:sort_order::NUMBER   AS sort_order
 FROM latest_api_responses r,
      LATERAL FLATTEN(INPUT => r.payload:academy:faqs) f
 WHERE r.endpoint = '/api/v1/academy';

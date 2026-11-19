@@ -5,22 +5,26 @@ USE DATABASE bootcamp;
 USE SCHEMA student_your_name;  -- Replace with your schema.
 
 CREATE TABLE IF NOT EXISTS slide_parse_results (
-    deck_id     VARCHAR,
-    parse_mode  VARCHAR,
-    raw_result  VARIANT,
-    parsed_at   TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
-);
+                                                   deck_id     VARCHAR,
+                                                   parse_mode  VARCHAR,
+                                                   raw_result  VARIANT,
+                                                   parsed_at   TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
+    );
 
 -- 5a. One AI_PARSE_DOCUMENT call per deck that has not been parsed yet.
 -- page_split returns a pages array. return_error_details (the third argument)
 -- wraps the result as {value, error} so failures are visible, not NULL.
 -- This step calls AI and incurs charges: 52 pages for program 908's two decks.
+-- Check the decks and staged files you are about to parse.
+SELECT * FROM slide_decks;
+SELECT * FROM DIRECTORY(@lesson_slides);
+
 INSERT INTO slide_parse_results (deck_id, parse_mode, raw_result)
 SELECT d.deck_id, 'LAYOUT',
        TO_VARIANT(AI_PARSE_DOCUMENT(
-           TO_FILE('@lesson_slides', d.stage_path),
-           OBJECT_CONSTRUCT('mode', 'LAYOUT', 'page_split', TRUE),
-           TRUE))
+               TO_FILE('@lesson_slides', d.stage_path),
+               OBJECT_CONSTRUCT('mode', 'LAYOUT', 'page_split', TRUE),
+               TRUE))
 FROM slide_decks d
 WHERE NOT EXISTS (SELECT 1 FROM slide_parse_results r
                   WHERE r.deck_id = d.deck_id AND r.parse_mode = 'LAYOUT'
@@ -66,7 +70,7 @@ SELECT d.deck_id || ':p' || LPAD((p.page_index + 1)::VARCHAR, 3, '0') AS slide_i
        p.page_index + 1 AS page_number,
        p.content
 FROM pages p
-JOIN slide_decks d ON d.deck_id = p.deck_id;
+         JOIN slide_decks d ON d.deck_id = p.deck_id;
 
 -- 5d. Inspect. Every page should exist, even pages with almost no text.
 SELECT lesson_slug, source_filename, pdf_title, page_count,

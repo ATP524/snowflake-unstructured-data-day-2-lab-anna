@@ -2,7 +2,7 @@
 
 Date: 2026-11-18  
 POC: Course instructor  
-TL;DR: Five GET endpoints under `https://www.dataexpert.io/api/v1`. Authenticate with a Bearer header. Slides redirect to a presigned S3 URL; many lessons return 404 for transcripts or slides.
+TL;DR: Five GET endpoints under `https://www.dataexpert.io/api/v1`, plus `/lesson/<slug>/video` (new, not yet observed). Authenticate with a Bearer header. Slides redirect to a presigned S3 URL; many lessons return 404 for transcripts or slides.
 
 This was observed with an instructor key on 2026-11-18. A student key returns only the programs and lessons that student can access.
 
@@ -48,6 +48,16 @@ A missing key returns `401 {"message":"Unauthorized"}`. A deactivated key return
 `302` with `Location: https://techcreator.s3.us-west-2.amazonaws.com/academy/2/course/<lesson_id>/<file>.pdf?<signature>`. The signed URL needs no other credentials. Don't forward the API key to it. Without slides: `404 {"error":"Slides not found for this lesson"}`.
 
 The PDFs are Canva exports with document information (`/Title`, `/Author`, `/CreationDate`). The two program 908 decks are 19 pages (7.6 MB) and 33 pages (3.0 MB) at 1440 × 810 points.
+
+### `GET /api/v1/lesson/<slug>/video`
+
+Added 2026-11-19 and not yet observed with a key. Without a key on 2026-11-19, production returned the site's HTML 404 page here, not the API's `401` JSON, so the route wasn't live yet. `ingest_videos` assumes it works like `/slides`:
+
+- A `302` to a presigned URL on a host in `VIDEO_HOSTS`, currently the slide bucket, or a `200` with the video itself.
+- `404` when the lesson has no video.
+- An MP4, MOV, WebM, or MKV body.
+
+Run `python3 python/check_api.py --program 908 --videos` with a key to see the real status, host, content type, and size without downloading. If the redirect host differs, add it to `VIDEO_HOSTS` and the network rule, then update this section.
 
 ## Availability across the catalog
 

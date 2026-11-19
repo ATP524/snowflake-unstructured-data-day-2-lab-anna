@@ -10,7 +10,8 @@ transcript text ─► SPLIT_TEXT_RECURSIVE_CHARACTER ─► transcript_chunks (
 slide PDFs ──────► AI_PARSE_DOCUMENT (page_split) ─► slide_pages (with PDF metadata)
 chunks + pages + FAQs ─► search_corpus ─► AI_EMBED vectors and a Cortex Search service
 question ─► Cortex Search ─► AI_COMPLETE ─► answer with [n] citations
-slide pages ─► rendered images ─► AI_MULTI_EMBED ─► text-to-image search
+slide pages ─► rendered images ─► AI_EMBED (voyage-multimodal-3) ─► text-to-image search
+lesson videos ─► AI_MULTI_EMBED (10-second segments) ─► 30-second clips ─► text-to-video search
 ```
 
 ## Lab sequence
@@ -28,8 +29,10 @@ slide pages ─► rendered images ─► AI_MULTI_EMBED ─► text-to-image se
 | 9 | [sql/09_ask_and_evaluate.sql](sql/09_ask_and_evaluate.sql) | Cited answers and retrieval scores | Yes |
 | 10 | [sql/10_slide_image_procedure.sql](sql/10_slide_image_procedure.sql) | `render_slide_images` procedure | No |
 | 11 | [sql/11_slide_image_search.sql](sql/11_slide_image_search.sql) | Slide image embeddings, text-to-image search, and image scores | Yes |
+| 12 | [sql/12_video_procedure.sql](sql/12_video_procedure.sql) | `ingest_videos` procedure | No |
+| 13 | [sql/13_video_search.sql](sql/13_video_search.sql) | Lesson videos, 30-second clip embeddings, text-to-video search, and video scores | Yes, once per video |
 
-Steps 10 and 11 are the image path. Do them if there is time and your instructor has confirmed `AI_MULTI_EMBED` works in the course account.
+Steps 10 and 11 are the image path. Do them if there is time and your instructor has confirmed `AI_EMBED` with `voyage-multimodal-3` works in the course account. Steps 12 and 13 are the video path, which needs `AI_MULTI_EMBED`.
 
 ## Before you begin
 
@@ -75,7 +78,7 @@ What the code does, and why:
 - It checks every download is really a PDF and under 100 MB, the `AI_PARSE_DOCUMENT` limit.
 - It names each deck by the SHA-256 of its bytes. A rerun skips unchanged decks, and a changed deck gets a new ID.
 - It reads the PDF's own metadata (title, author, created date, page count) with `pypdf`.
-- It retries rate limits and server errors, and logs every request outcome to `ingest_log`.
+- It retries rate limits and server errors, and returns a summary with counts of transcripts, decks, missing items, and errors, plus a short reason for each error in `error_details`.
 
 They are caller's rights procedures, so they write to the schema you are using when you `CALL` them.
 
@@ -92,7 +95,7 @@ SET program_id = 908;
 CALL ingest_lessons($program_id, 40);
 ```
 
-It requests a transcript for every lesson and slides for every lesson the catalog marks `has_slides`. Many lessons have neither yet: they get logged as `MISSING`, which is expected. For program 908, expect 3 transcripts and 2 slide decks:
+It requests a transcript for every lesson and slides for every lesson the catalog marks `has_slides`. Many lessons have neither yet: they're counted under `missing` in the summary, which is expected. For program 908, expect 3 transcripts and 2 slide decks:
 
 | Lesson | Transcript | Slides |
 | --- | --- | --- |
@@ -101,7 +104,7 @@ It requests a transcript for every lesson and slides for every lesson the catalo
 | Unstructured Data Modeling Day 1 Lecture | 43 minutes | `w1d1.pdf`, 33 pages |
 | Unstructured Data Modeling Day 1 Lab | 55 minutes | No |
 
-The remaining queries show the counts by status, the transcripts and their cues, and each deck's PDF metadata and stage path. Investigate any `ERROR` row before you continue.
+The remaining queries show the transcripts and their cues, and each deck's PDF metadata and stage path. If the summary's `errors` count is above 0, read `error_details`, which names the lesson, the endpoint, and the reason, and fix it before you continue.
 
 ## Step 4: chunk the full transcripts
 
@@ -170,12 +173,27 @@ Use the per-question table to find where the methods disagree, then look at what
 Run [sql/10_slide_image_procedure.sql](sql/10_slide_image_procedure.sql) to create `render_slide_images`. Then run [sql/11_slide_image_search.sql](sql/11_slide_image_search.sql) one section at a time.
 
 1. `CALL render_slide_images(1600, FALSE);` draws every page to a PNG in `@slide_images` with `pypdfium2`, about 60 to 360 KB per page. Rendering is not the same as `AI_PARSE_DOCUMENT`'s image extraction, which only pulls embedded pictures out of the page. Open one with the presigned URL query.
-2. `AI_MULTI_EMBED('twelvelabs-marengo-embed-3-0', TO_FILE(...))` embeds each image as a 512-dimension vector. The same model embeds text queries into the same space, so text can rank images.
+2. `AI_EMBED('voyage-multimodal-3', TO_FILE(...))` embeds each image as a 1,024-dimension vector. The same model embeds text queries into the same space, so text can rank images. Run the one-row text check at the top of 11b first: Snowflake's reference lists this model for images only, and 11c and 11d need it to accept text.
 3. Search for the reliability chart with an image query, then with the slide-text query, and compare.
 4. Add the `IMAGE` method to the evaluation. It only returns slides, so it is scored on the questions with a slide answer. Compare ranks, not similarity values: scores from different models are not comparable.
 5. Optionally, have a vision model describe the text-light slides in `slide_descriptions`. To use the descriptions, append them to `search_text` in step 6, then rerun steps 6, 7, and 9 to see if text retrieval improves.
 
-`AI_MULTI_EMBED` runs natively in AWS US East 1 and needs cross-region inference elsewhere. If it fails, ask your instructor before changing account settings.
+`AI_EMBED` with image input runs natively in AWS US West 2, AWS US East 1, AWS Europe Central 1, and Azure West Europe, and needs cross-region inference elsewhere. If it fails, ask your instructor before changing account settings.
+
+## Steps 12 and 13: search lesson videos in 30-second clips
+
+A transcript records what was said. A video embedding also captures what was on screen and what it sounded like, so a search can find the moment a demo or chart appears even if nobody describes it.
+
+Run all of [sql/12_video_procedure.sql](sql/12_video_procedure.sql) to create `ingest_videos`. Like step 2, it's generated from [python/dataexpert_ingest.py](python/dataexpert_ingest.py). Then run [sql/13_video_search.sql](sql/13_video_search.sql) one section at a time.
+
+1. 13a creates the `@lesson_videos` stage and the `lesson_videos` table.
+2. 13b runs `CALL ingest_videos($program_id, 40);`. It requests `/api/v1/lesson/<slug>/video` for each lesson and treats video downloads the same way as slides: the key goes only to `www.dataexpert.io`, any redirect must point to an allowed storage host, and the stored URL drops its signature. Each video is streamed to a temporary file, checked, hashed, staged, and deleted before the next. Unchanged videos aren't re-uploaded, but they are downloaded again to check the hash. The summary counts uploads, missing videos, and errors, and `error_details` gives a reason for each error.
+3. 13c makes one `AI_MULTI_EMBED('twelvelabs-marengo-embed-3-0', ...)` call per video. Marengo segments a video into fixed lengths of at most 10 seconds, so the call asks for 10-second segments. Each segment gets three 512-dimension vectors: `visual`, `audio`, and `transcription`. A rerun skips videos that already embedded.
+4. 13d builds the 30-second clips. Each run of three segments in the same 30-second window is averaged with `VECTOR_AVG`, per modality. Embedding each 30-second window separately would also work, but it takes about 90 calls for a 45-minute lecture instead of one.
+5. 13e searches the clips with a text question. It shows each modality's similarity, their average as `combined`, the overlapping transcript chunk from step 4, and a `watch_url` that opens the video at the clip's start. Then try a question about what is on screen and check whether `visual` leads.
+6. 13f scores clip search on step 9's questions that have a transcript window in a lesson with video. A clip counts as correct when it overlaps the labeled window. Text `VECTOR` from step 9 on the same questions is the baseline. It can also be right with a slide or an FAQ, so it has more ways to win.
+
+`AI_MULTI_EMBED` runs natively in AWS US East 1 and needs cross-region inference elsewhere. It accepts videos up to 4 hours and 6 GB; the procedure stops at 5 GB.
 
 ## What to report
 
@@ -183,12 +201,13 @@ Run [sql/10_slide_image_procedure.sql](sql/10_slide_image_procedure.sql) to crea
 - Two questions where the methods disagree, what each method returned, and a reason you can verify from the content
 - One `ask_course` answer whose citations you checked against the original slide or recording, and whether the refusal question was refused
 - One change you would make to chunking or the corpus, and how you would measure whether it helped
+- If you ran the video path: the clip scores by modality next to `VECTOR`, and one clip you watched that a modality found and the transcript search missed, or the reverse
 
 ## Rerunning and costs
 
 The ingestion procedures are safe to rerun. Transcripts are replaced, unchanged decks are skipped, and catalog responses are appended; the views read the latest response. Steps 4, 6, and 7 rebuild their tables. Step 5 parses only decks without a successful parse.
 
-AI calls for program 908: 2 parse calls covering 52 pages, about 140 embeddings, one Cortex Search service, 4 answers, and 15 query embeddings plus 15 searches for evaluation. The image path adds 52 image embeddings, about 13 query embeddings, and about a dozen optional descriptions. Drop the search service when you are done to stop its refresh:
+AI calls for program 908: 2 parse calls covering 52 pages, about 140 embeddings, one Cortex Search service, 4 answers, and 15 query embeddings plus 15 searches for evaluation. The image path adds 52 image embeddings, about 13 query embeddings, and about a dozen optional descriptions. The video path makes one `AI_MULTI_EMBED` call per video, billed by video length, plus about 10 query embeddings. Staged videos also use storage; `REMOVE @lesson_videos;` deletes them. Drop the search service when you are done to stop its refresh:
 
 ```sql
 DROP CORTEX SEARCH SERVICE IF EXISTS course_search;
@@ -201,13 +220,18 @@ DROP CORTEX SEARCH SERVICE IF EXISTS course_search;
 | `DataExpert API rejected the key (HTTP 401: API key is inactive)` | Get an active key from onboarding and rerun the `CREATE OR REPLACE SECRET` statement |
 | `Secret ... does not exist or not authorized` | Create the secret in the same schema where you created and call the procedures |
 | `Integration DATAEXPERT_API_ACCESS does not exist or not authorized` | Ask your instructor to run the instructor setup and grant usage |
-| Request times out or is blocked | The network rule must include both `www.dataexpert.io` and the slide storage host; check `ingest_log` |
+| Request times out or is blocked | The network rule must include both `www.dataexpert.io` and the slide storage host; check `error_details` in the `ingest_lessons` summary |
 | `No lessons for program ...` | Run `CALL ingest_catalog();` first, then check `SELECT * FROM programs;` |
-| Many `MISSING` rows | Expected. Not every lesson has a transcript or slides yet |
+| High `missing` count in the summary | Expected. Not every lesson has a transcript or slides yet |
 | Parse result has an error | Inspect `slide_parse_results.raw_result:error`; the stage must use `SNOWFLAKE_SSE` |
 | Cortex Search query fails right after creation | Wait for the first build; check `SHOW CORTEX SEARCH SERVICES` |
 | `ask_course` fails on the model | Pass a model available in your region, for example `'llama3.3-70b'` |
-| `AI_MULTI_EMBED` unavailable | It needs AWS US East 1 or cross-region inference; skip step 11 or ask your instructor |
+| `AI_EMBED` rejects an image or `voyage-multimodal-3` | Image input needs a supported region or cross-region inference; skip step 11 or ask your instructor |
+| The 11b text check fails | `voyage-multimodal-3` doesn't take text in this account, so text can't rank images; skip 11c and 11d |
+| `Unexpected video redirect host` in `error_details` | Videos are served from a host the lab doesn't allow yet. The instructor adds it to `VIDEO_HOSTS` and the network rule, then you rerun steps 12 and 13b |
+| Every lesson is `missing` in `ingest_videos` | The API has no videos for this program, or `/video` isn't live yet; run `python3 python/check_api.py --program 908 --videos` |
+| `Video exceeds the 5 GB limit` | That video is too large for this lab; the others still load |
+| `AI_MULTI_EMBED` unavailable | It needs AWS US East 1 or cross-region inference; skip step 13 or ask your instructor |
 | Evaluation existence check returns rows | A labeled lesson was not ingested, or a deck changed page numbers |
 
 ## Files
@@ -215,10 +239,10 @@ DROP CORTEX SEARCH SERVICE IF EXISTS course_search;
 | Path | Purpose |
 | --- | --- |
 | `sql/` | Worksheets, in order. `sql/00_instructor_setup.sql` is for the instructor only |
-| `python/dataexpert_ingest.py` | API client and ingestion handlers |
+| `python/dataexpert_ingest.py` | API client and ingestion handlers, including videos |
 | `python/course_search.py` | Cited answers and Cortex Search evaluation |
 | `python/render_slides.py` | Page rendering for the image path |
-| `python/build_sql.py` | Regenerates worksheets 02, 08, and 10 from the handlers |
+| `python/build_sql.py` | Regenerates worksheets 02, 08, 10, and 12 from the handlers |
 | `python/check_api.py` | Checks a key and lists available content, from your laptop |
 | `tests/` | Offline tests with fake Snowflake sessions and HTTP |
 | [docs/API_REFERENCE.md](docs/API_REFERENCE.md) | Observed API endpoints, responses, and errors |
@@ -228,4 +252,4 @@ To change a procedure, edit its Python file, run `python3 python/build_sql.py`, 
 
 ## References
 
-[AI_PARSE_DOCUMENT](https://docs.snowflake.com/en/sql-reference/functions/ai_parse_document) · [SPLIT_TEXT_RECURSIVE_CHARACTER](https://docs.snowflake.com/en/sql-reference/functions/split_text_recursive_character-snowflake-cortex) · [AI_EMBED](https://docs.snowflake.com/en/sql-reference/functions/ai_embed) · [AI_MULTI_EMBED](https://docs.snowflake.com/en/sql-reference/functions/ai_multi_embed) · [Cortex Search](https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-search/cortex-search-overview) · [SEARCH_PREVIEW](https://docs.snowflake.com/en/sql-reference/functions/search_preview-snowflake-cortex) · [AI_COMPLETE](https://docs.snowflake.com/en/sql-reference/functions/ai_complete) · [External network access](https://docs.snowflake.com/en/developer-guide/external-network-access/creating-using-external-network-access)
+[AI_PARSE_DOCUMENT](https://docs.snowflake.com/en/sql-reference/functions/ai_parse_document) · [SPLIT_TEXT_RECURSIVE_CHARACTER](https://docs.snowflake.com/en/sql-reference/functions/split_text_recursive_character-snowflake-cortex) · [AI_EMBED](https://docs.snowflake.com/en/sql-reference/functions/ai_embed) · [AI_MULTI_EMBED](https://docs.snowflake.com/en/sql-reference/functions/ai_multi_embed) · [VECTOR_AVG](https://docs.snowflake.com/en/sql-reference/functions/vector_avg) · [Cortex Search](https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-search/cortex-search-overview) · [SEARCH_PREVIEW](https://docs.snowflake.com/en/sql-reference/functions/search_preview-snowflake-cortex) · [AI_COMPLETE](https://docs.snowflake.com/en/sql-reference/functions/ai_complete) · [External network access](https://docs.snowflake.com/en/developer-guide/external-network-access/creating-using-external-network-access)

@@ -8,7 +8,7 @@ USE SCHEMA student_your_name;  -- Replace with your schema.
 -- 4a. Look at what you are splitting: one long, punctuated string per lesson.
 SELECT lesson_slug, LENGTH(transcript_text) AS characters,
        fmt_ts(duration_seconds) AS duration,
-       LEFT(transcript_text, 400) AS preview
+    LEFT(transcript_text, 400) AS preview
 FROM lesson_transcripts
 WHERE TRIM(transcript_text) <> ''
 ORDER BY lesson_slug;
@@ -49,20 +49,20 @@ SELECT lesson_slug || ':t' || LPAD(chunk_index::VARCHAR, 4, '0') AS chunk_id,
        NULLIF(start_char, 0) AS start_char,
        NULLIF(start_char, 0) + LENGTH(chunk_text) - 1 AS end_char,
        ROUND((NULLIF(start_char, 0) - 1) / total_characters * duration_seconds, 1)
-           AS start_seconds,
+                                                                 AS start_seconds,
        ROUND(LEAST(NULLIF(start_char, 0) - 1 + LENGTH(chunk_text), total_characters)
-             / total_characters * duration_seconds, 1) AS end_seconds,
+                 / total_characters * duration_seconds, 1) AS end_seconds,
        TRIM(REGEXP_REPLACE(chunk_text, '\\s+', ' ')) AS chunk_text
 FROM split;
 
 -- 4c. Inspect. Every chunk should have a time range and overlap the next one.
 SELECT chunk_id, fmt_ts(start_seconds) AS starts, fmt_ts(end_seconds) AS ends,
        LENGTH(chunk_text) AS characters,
-       LEFT(chunk_text, 160) AS preview,
-       RIGHT(chunk_text, 80) AS ending
+    LEFT(chunk_text, 160) AS preview,
+    RIGHT(chunk_text, 80) AS ending
 FROM transcript_chunks
 ORDER BY lesson_slug, chunk_index
-LIMIT 25;
+    LIMIT 25;
 
 SELECT lesson_slug,
        COUNT(*) AS chunks,
@@ -93,9 +93,9 @@ WHERE start_char > prev_end_char + 2;
 -- 4d. Compare: the same split with no overlap. Look at the chunk endings:
 -- without overlap, a sentence cut at a boundary is never seen whole.
 SELECT t.lesson_slug, s.index AS chunk_index, LENGTH(s.value::VARCHAR) AS characters,
-       RIGHT(s.value::VARCHAR, 120) AS chunk_ending
+    RIGHT(s.value::VARCHAR, 120) AS chunk_ending
 FROM lesson_transcripts t,
-     LATERAL FLATTEN(INPUT => SNOWFLAKE.CORTEX.SPLIT_TEXT_RECURSIVE_CHARACTER(
-         t.transcript_text, 'none', 1500, 0)) s
+    LATERAL FLATTEN(INPUT => SNOWFLAKE.CORTEX.SPLIT_TEXT_RECURSIVE_CHARACTER(
+    t.transcript_text, 'none', 1500, 0)) s
 ORDER BY t.lesson_slug, chunk_index
-LIMIT 10;
+    LIMIT 10;

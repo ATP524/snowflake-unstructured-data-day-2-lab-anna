@@ -56,6 +56,21 @@ PROCEDURES = {
              "render_slide_images"),
         ],
     },
+    "12_video_procedure.sql": {
+        "module": "dataexpert_ingest.py",
+        "intro": (
+            "Step 12 (video path): create the procedure that downloads lesson videos\n"
+            "from /api/v1/lesson/<slug>/video into @lesson_videos. It uses your\n"
+            "dataexpert_api_key secret and the instructor's external access integration.\n"
+            "Run the whole worksheet once, then continue with 13_video_search.sql."
+        ),
+        "packages": ("snowflake-snowpark-python", "requests"),
+        "network": True,
+        "procedures": [
+            ("ingest_videos(program_id NUMBER, max_lessons NUMBER DEFAULT 40)",
+             "ingest_videos"),
+        ],
+    },
 }
 
 

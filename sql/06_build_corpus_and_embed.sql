@@ -16,7 +16,7 @@ SELECT chunk_id                         AS source_id,
        'Lesson: ' || lesson_title || '\n' || chunk_text AS search_text,
        start_seconds, end_seconds,
        NULL::VARCHAR AS deck_id, NULL::NUMBER AS page_number, NULL::NUMBER AS faq_id,
-       NULL::VARCHAR AS source_filename
+    NULL::VARCHAR AS source_filename
 FROM transcript_chunks
 UNION ALL
 SELECT slide_id,
@@ -63,7 +63,7 @@ GROUP BY source_type;
 -- 6c. Your first vector search. Embed the question with the same model, then
 -- rank by cosine similarity. The arctic-embed v2 model card recommends a
 -- 'query: ' prefix on queries, but not on documents.
-SET question = 'Why should I convert video to MP3 before transcribing it?';
+SET question = 'What is the refund policy for live boot camps?';
 
 WITH q AS (
     SELECT AI_EMBED('snowflake-arctic-embed-l-v2.0', 'query: ' || $question) AS v
@@ -71,9 +71,9 @@ WITH q AS (
 SELECT c.source_type,
        c.citation,
        ROUND(VECTOR_COSINE_SIMILARITY(e.embedding, q.v), 3) AS similarity,
-       LEFT(c.search_text, 220) AS preview
+    LEFT(c.search_text, 220) AS preview
 FROM text_embeddings e
-JOIN search_corpus c ON c.source_id = e.source_id
-CROSS JOIN q
+    JOIN search_corpus c ON c.source_id = e.source_id
+    CROSS JOIN q
 ORDER BY similarity DESC
-LIMIT 5;
+    LIMIT 10;

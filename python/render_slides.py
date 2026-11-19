@@ -10,7 +10,7 @@ import io
 
 SOURCE_STAGE = "@lesson_slides"
 IMAGE_STAGE = "@slide_images"
-MAX_IMAGE_BYTES = int(4.5 * 1024 * 1024)  # AI_MULTI_EMBED accepts images up to 5 MB.
+MAX_IMAGE_BYTES = int(4.5 * 1024 * 1024)  # Well under AI_EMBED's 10 MB image limit.
 MIN_WIDTH, MAX_WIDTH = 512, 2400
 
 
