@@ -2,3 +2,4 @@
 *.mov
 *.avi
 .DS_Store
+media_archive_chunks/
