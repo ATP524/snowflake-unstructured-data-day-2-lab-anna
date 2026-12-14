@@ -172,4 +172,5 @@ $$;
 -- @runbook:begin 01.check role=CHECK expect=output purpose=Session context and fmt_ts examples ('1:15' and '1:02:05')
 SELECT CURRENT_ROLE(), CURRENT_DATABASE(), CURRENT_SCHEMA(), fmt_ts(75.4), fmt_ts(3725);
 -- @runbook:end 01.check
-//function that we will use to format timestamp so when we query context and get video back and we get the actual human readable video timestamp
+
+--function that we will use to format timestamp so when we query context and get video back and we get the actual human readable video timestamp
